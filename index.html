@@ -384,6 +384,10 @@
        enquanto o vídeo em si ainda está carregando. */
     video.lazy-video{opacity:1}
     .gif-tag{background:rgba(20,12,6,.78);color:#ffd9b8}
+    .gif-tag.is-loading{animation:video-pulse 1s ease-in-out infinite}
+    @keyframes video-pulse{50%{opacity:.45}}
+    .video-status{margin:.5rem 0 0;font-size:.8125rem;font-weight:700;color:var(--dim);text-align:center}
+    .video-status:empty{display:none}
     .catalog-search:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
     .set-btn.done{box-shadow:0 10px 22px rgba(255,122,26,.28)}
     .check-circle.done{box-shadow:0 8px 18px rgba(255,122,26,.3)}
@@ -406,6 +410,7 @@
       button,.exercise,.catalog-card,.achievement{transition:none}
       button:active{transform:none}
       video.lazy-video{transition:none}
+      .gif-tag.is-loading{animation:none}
     }
   </style>
 </head>
@@ -1442,19 +1447,96 @@ function posterFor(demoObj){
 function dialogOpen(){
   return !!(demo || onboarding || victory);
 }
-function playVideo(video){
-  if(reducedMotion) return;
-  /* Com diálogo aberto, só o vídeo de dentro dele toca. */
-  if(dialogOpen() && !(video.closest && video.closest("#dialog-root"))) return;
+/* Na versão publicada (arquivo único) cada vídeo viaja embutido como
+   data URI base64 dentro do catálogo. Atribuir esse textão direto ao
+   <video> é o caminho que trava no Chrome do Android: sem range
+   requests, o decodificador precisa engolir a string inteira a cada
+   tentativa, e vários vídeos ao mesmo tempo derrubam uns aos outros.
+   Aqui o data URI vira Blob uma única vez por exercício (cache pela
+   chave) e o elemento recebe uma blob: URL curta, que o navegador
+   trata como arquivo local: carrega, decodifica e faz loop sem rede.
+   No app (vídeos em assets/) o caminho é usado como está. */
+var blobUrlCache={};
+var videoLoadQueue=[];
+var activeVideoLoads=0;
+var MAX_VIDEO_LOADS=3;
+var lazySweepTimer=null;
+function rawVideoSource(video){
+  var demoObj=findDemo(video.getAttribute("data-demo-key"));
+  if(demoObj && demoObj.video) return demoObj.video;
+  return video.getAttribute("data-src")||"";
+}
+function blobUrlFor(key,raw,forceFresh){
+  if(!raw || raw.indexOf("data:")!==0) return raw;
+  if(blobUrlCache[key] && !forceFresh) return blobUrlCache[key];
+  try{
+    var comma=raw.indexOf(",");
+    var mime=(raw.slice(5,comma).split(";")[0])||"video/mp4";
+    var bin=atob(raw.slice(comma+1));
+    var bytes=new Uint8Array(bin.length);
+    for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+    var url=URL.createObjectURL(new Blob([bytes],{type:mime}));
+    blobUrlCache[key]=url;
+    return url;
+  }catch(e){
+    return raw;
+  }
+}
+function setVideoStatus(video,state){
+  video.setAttribute("data-video-state",state||"");
+  var btn=video.closest ? video.closest(".demo-btn") : null;
+  if(btn){
+    var tag=btn.querySelector(".gif-tag");
+    if(tag){
+      tag.classList.toggle("is-loading",state==="loading");
+      tag.innerHTML = state==="loading" ? "CARREGANDO…"
+        : state==="blocked" ? "TOQUE P/ TOCAR"
+        : state==="error" ? "ERRO · TOQUE P/ TENTAR"
+        : icon("expand",11)+"VÍDEO";
+    }
+  }
+  if(video.closest && video.closest("#dialog-root")){
+    var note=document.getElementById("dialog-video-status");
+    if(note) note.textContent = state==="loading" ? "Carregando vídeo…"
+      : state==="blocked" ? "Toque no vídeo para reproduzir."
+      : state==="error" ? "Não consegui carregar o vídeo. Toque nele para tentar de novo."
+      : "";
+  }
+}
+function primeVideo(video){
   /* Alguns navegadores móveis só liberam o autoplay se o muted estiver
      na propriedade, não só no atributo do HTML. */
   video.muted=true;
   video.defaultMuted=true;
   video.playsInline=true;
+  video.setAttribute("muted","");
+  video.setAttribute("playsinline","");
   var rate=parseFloat(video.getAttribute("data-rate"));
   if(rate>0) video.playbackRate=rate;
-  var promise=video.play();
-  if(promise && promise.catch) promise.catch(function(){});
+}
+function playVideo(video){
+  if(reducedMotion) return;
+  /* Com diálogo aberto, só o vídeo de dentro dele toca. */
+  if(dialogOpen() && !(video.closest && video.closest("#dialog-root"))) return;
+  primeVideo(video);
+  if(!video.getAttribute("src")){
+    video._wantPlay=true;
+    ensureVideoSrc(video,false,true);
+    return;
+  }
+  if(video.readyState<2){
+    /* Play antes do primeiro quadro é abortado no Android e o vídeo
+       fica parado na capa; espera o quadro chegar (loadeddata). */
+    video._wantPlay=true;
+    setVideoStatus(video,"loading");
+    return;
+  }
+  var promise;
+  try{ promise=video.play(); }catch(e){ promise=null; }
+  if(promise && promise.catch) promise.catch(function(err){
+    if(err && err.name==="NotAllowedError") setVideoStatus(video,"blocked");
+    /* AbortError: um load() cruzou o play; o loadeddata tenta de novo. */
+  });
 }
 function videoInViewport(video){
   var rect=video.getBoundingClientRect();
@@ -1462,66 +1544,143 @@ function videoInViewport(video){
 }
 function retryVideo(video){
   var tries=Number(video.getAttribute("data-retries")||0);
-  if(tries>=3 || !video.isConnected) return;
+  if(!video.isConnected || !video.getAttribute("src")) return;
+  if(tries>=3){
+    video._wantPlay=false;
+    setVideoStatus(video,"error");
+    return;
+  }
   video.setAttribute("data-retries",String(tries+1));
+  setVideoStatus(video,"loading");
   setTimeout(function(){
     if(!video.isConnected) return;
-    video.removeAttribute("src");
-    ensureVideoSrc(video,true);
-    if(videoInViewport(video)) playVideo(video);
+    video._wantPlay=video._wantPlay || videoInViewport(video)
+      || !!(video.closest && video.closest("#dialog-root"));
+    ensureVideoSrc(video,true,true);
   },700*(tries+1));
 }
-function ensureVideoSrc(video,force){
-  if(video.getAttribute("src") && !force) return;
-  var src=video.getAttribute("data-src");
-  if(!src) return;
-  video.muted=true;
-  video.defaultMuted=true;
-  video.playsInline=true;
-  var poster=POSTERS[video.getAttribute("data-demo-key")];
+function startVideoLoad(video,force){
+  var key=video.getAttribute("data-demo-key")||"";
+  var raw=rawVideoSource(video);
+  if(!raw){ setVideoStatus(video,"error"); return; }
+  primeVideo(video);
+  var poster=POSTERS[key];
   if(poster && !video.poster) video.poster=poster;
-  video.classList.add("loaded");
-  video.src=src;
-  video.load();
-  /* Vigia: se em 6s nenhum quadro chegou (rede travou no meio), tenta
-     de novo em vez de deixar a caixa parada para sempre. */
-  var watchdog=setTimeout(function(){
-    if(video.isConnected && video.readyState<2) retryVideo(video);
-  },6000);
-  video.addEventListener("loadeddata",function(){ clearTimeout(watchdog); },{once:true});
+  video.preload="auto";
+  setVideoStatus(video,"loading");
+  /* Tentativas: blob em cache → blob novo (decodificador fresco) →
+     fonte crua (data URI/caminho) → blob novo. */
+  var tries=Number(video.getAttribute("data-retries")||0);
+  video.src = tries===2 ? raw : blobUrlFor(key,raw,force && tries>0);
+  try{ video.load(); }catch(e){}
+  activeVideoLoads++;
+  var released=false;
+  function release(){
+    if(released) return;
+    released=true;
+    activeVideoLoads=Math.max(0,activeVideoLoads-1);
+    pumpVideoQueue();
+  }
+  video.addEventListener("loadeddata",release,{once:true});
+  video.addEventListener("error",release,{once:true});
+  setTimeout(release,15000);
+  /* Vigia generosa: só reinicia se em 12s nenhum quadro chegou.
+     (A antiga, de 6s, derrubava carregamentos lentos no celular e o
+     vídeo nunca terminava de abrir.) */
+  clearTimeout(video._watchdog);
+  video._watchdog=setTimeout(function(){
+    if(video.isConnected && video.getAttribute("src") && video.readyState<2)
+      retryVideo(video);
+  },12000);
+}
+function pumpVideoQueue(){
+  while(activeVideoLoads<MAX_VIDEO_LOADS && videoLoadQueue.length){
+    var item=videoLoadQueue.shift();
+    item.video._queued=false;
+    if(item.video.isConnected) startVideoLoad(item.video,item.force);
+  }
+}
+function ensureVideoSrc(video,force,priority){
+  if(video.getAttribute("src") && !force){
+    if(video.readyState>=2 && video.getAttribute("data-video-state")==="loading")
+      setVideoStatus(video,"");
+    return;
+  }
+  if(video._queued && !force){
+    if(priority){
+      videoLoadQueue=videoLoadQueue.filter(function(item){ return item.video!==video; });
+      videoLoadQueue.unshift({video:video,force:force});
+    }
+    return;
+  }
+  video._queued=true;
+  var item={video:video,force:!!force};
+  if(priority) videoLoadQueue.unshift(item); else videoLoadQueue.push(item);
+  pumpVideoQueue();
+}
+function unloadVideo(video){
+  /* Longe da tela: pausa e solta o decodificador (o Android tem
+     poucos; vídeos acumulados derrubam os que estão visíveis).
+     A capa fica, e o blob em cache faz a volta ser instantânea. */
+  video._wantPlay=false;
+  video._queued=false;
+  videoLoadQueue=videoLoadQueue.filter(function(item){ return item.video!==video; });
+  clearTimeout(video._watchdog);
+  if(!video.paused) video.pause();
+  if(video.getAttribute("src")){
+    video.removeAttribute("src");
+    try{ video.load(); }catch(e){}
+  }
+  video.removeAttribute("data-retries");
+  setVideoStatus(video,"");
 }
 function wireVideo(video){
   if(video.getAttribute("data-wired")) return;
   video.setAttribute("data-wired","1");
-  video.addEventListener("error",function(){ retryVideo(video); });
+  video.addEventListener("error",function(){
+    if(video.getAttribute("src")) retryVideo(video);
+  });
   video.addEventListener("loadeddata",function(){
+    clearTimeout(video._watchdog);
     video.classList.add("loaded");
+    if(video.getAttribute("data-video-state")==="loading") setVideoStatus(video,"");
+    if(video._wantPlay && (videoInViewport(video)
+        || (video.closest && video.closest("#dialog-root"))))
+      playVideo(video);
+  });
+  video.addEventListener("playing",function(){
     video.removeAttribute("data-retries");
+    setVideoStatus(video,"");
   });
 }
 function observeLazy(){
   var videos=document.querySelectorAll("video.lazy-video");
   videos.forEach(wireVideo);
   if(!("IntersectionObserver" in window)){
-    videos.forEach(function(video){ ensureVideoSrc(video); playVideo(video); });
+    videos.forEach(function(video){
+      if(videoInViewport(video)){ ensureVideoSrc(video,false,true); playVideo(video); }
+    });
     return;
   }
   if(!lazyLoadObserver){
-    /* Perto da tela: baixa capa + vídeo, mas ainda não toca. */
+    /* Perto da tela: carrega (no máximo 3 por vez). Longe: solta o
+       decodificador para não travar os vídeos visíveis. */
     lazyLoadObserver=new IntersectionObserver(function(entries){
       entries.forEach(function(entry){
         if(entry.isIntersecting) ensureVideoSrc(entry.target);
+        else if(entry.target.getAttribute("src")) unloadVideo(entry.target);
       });
     },{rootMargin:"600px 0px"});
-    /* Na tela de verdade: toca. Fora dela: pausa e libera o decoder. */
+    /* Na tela de verdade: toca. Fora dela: pausa. */
     lazyPlayObserver=new IntersectionObserver(function(entries){
       entries.forEach(function(entry){
         var video=entry.target;
         if(entry.isIntersecting){
-          ensureVideoSrc(video);
+          ensureVideoSrc(video,false,true);
           playVideo(video);
-        } else if(!video.paused){
-          video.pause();
+        } else {
+          video._wantPlay=false;
+          if(!video.paused) video.pause();
         }
       });
     },{rootMargin:"0px",threshold:0.1});
@@ -1530,6 +1689,19 @@ function observeLazy(){
     lazyLoadObserver.unobserve(video); lazyLoadObserver.observe(video);
     lazyPlayObserver.unobserve(video); lazyPlayObserver.observe(video);
   });
+  /* Rede de segurança: se o IntersectionObserver não disparar (aba
+     restaurada, diálogo fechado por cima etc.), os vídeos visíveis
+     carregam e tocam mesmo assim. */
+  clearTimeout(lazySweepTimer);
+  lazySweepTimer=setTimeout(function(){
+    if(dialogOpen() || document.hidden) return;
+    document.querySelectorAll("video.lazy-video").forEach(function(video){
+      if(videoInViewport(video) && video.paused){
+        ensureVideoSrc(video,false,true);
+        playVideo(video);
+      }
+    });
+  },700);
 }
 /* Troca o HTML de um bloco reaproveitando os <video> que já estavam
    nele (mesmo exercício = mesmo elemento, com o quadro e o tempo
@@ -1538,7 +1710,7 @@ function observeLazy(){
 function setHtmlPreservingVideos(el,html){
   var pool={};
   el.querySelectorAll("video.lazy-video").forEach(function(video){
-    var key=video.getAttribute("data-demo-key")||video.getAttribute("data-src");
+    var key=video.getAttribute("data-demo-key");
     if(!pool[key]) pool[key]=[];
     pool[key].push(video);
     if(lazyLoadObserver) lazyLoadObserver.unobserve(video);
@@ -1546,40 +1718,54 @@ function setHtmlPreservingVideos(el,html){
   });
   el.innerHTML=html;
   el.querySelectorAll("video.lazy-video").forEach(function(video){
-    var key=video.getAttribute("data-demo-key")||video.getAttribute("data-src");
+    var key=video.getAttribute("data-demo-key");
     if(pool[key] && pool[key].length) video.replaceWith(pool[key].shift());
   });
   Object.keys(pool).forEach(function(key){
-    pool[key].forEach(function(video){
-      video.pause();
-      video.removeAttribute("src");
-      try{ video.load(); }catch(e){}
-    });
+    pool[key].forEach(unloadVideo);
   });
 }
 function pauseAllVideos(){
   document.querySelectorAll("video").forEach(function(video){ if(!video.paused) video.pause(); });
 }
-/* Se o navegador bloqueou o autoplay (economia de bateria/dados), o
-   primeiro toque na página destrava os vídeos visíveis. */
+/* Se o navegador bloqueou o autoplay (economia de bateria/dados) ou
+   um vídeo deu erro, o toque na página destrava/tenta de novo. */
 document.addEventListener("pointerdown",function(){
-  if(dialogOpen()) return;
+  if(dialogOpen()){
+    var dialogVideo=document.querySelector("#dialog-root video");
+    if(dialogVideo && dialogVideo.paused){
+      if(dialogVideo.getAttribute("data-video-state")==="error")
+        dialogVideo.removeAttribute("data-retries");
+      ensureVideoSrc(dialogVideo,false,true);
+      playVideo(dialogVideo);
+    }
+    return;
+  }
   document.querySelectorAll("video.lazy-video").forEach(function(video){
-    if(video.paused && video.getAttribute("src") && videoInViewport(video)) playVideo(video);
+    if(video.paused && videoInViewport(video)){
+      if(video.getAttribute("data-video-state")==="error")
+        video.removeAttribute("data-retries");
+      ensureVideoSrc(video,false,true);
+      playVideo(video);
+    }
   });
 },{passive:true});
 document.addEventListener("visibilitychange",function(){
   if(document.hidden){ pauseAllVideos(); return; }
   if(dialogOpen()) return;
   document.querySelectorAll("video.lazy-video").forEach(function(video){
-    if(videoInViewport(video)){ ensureVideoSrc(video); playVideo(video); }
+    if(videoInViewport(video)){ ensureVideoSrc(video,false,true); playVideo(video); }
   });
 });
 function demoVideoTag(demoObj,cls){
-  return '<video class="'+cls+'" data-demo-key="'+esc(demoObj.key)+'" data-src="'+esc(demoObj.video)+'"'
+  /* Sem data-src: na versão de arquivo único o caminho do vídeo é um
+     data URI de dezenas de KB, e repetir isso no atributo de cada
+     card (catálogo inteiro!) pesava o DOM e travava o celular. A
+     fonte é resolvida pela chave, direto do catálogo. */
+  return '<video class="'+cls+'" data-demo-key="'+esc(demoObj.key)+'"'
     + ' poster="'+posterFor(demoObj)+'"'
     + (demoObj.rate?' data-rate="'+demoObj.rate+'"':'')
-    + ' muted loop playsinline preload="none" aria-label="'+esc(demoObj.alt)+'"></video>';
+    + ' muted loop playsinline webkit-playsinline preload="none" aria-label="'+esc(demoObj.alt)+'"></video>';
 }
 function demoButton(demoObj){
   return '<button type="button" class="demo-btn" data-action="demo" data-demo="'+esc(demoObj.key)+'" aria-label="Ampliar demonstração de '+esc(demoObj.name)+'">'
@@ -2568,12 +2754,17 @@ function renderDialog(){
       + '<div class="dialog"><div class="dialog-head"><div><h2>'+esc(demo.name)+(demo.diff?diffBadge(demo):"")+'</h2>'
       + '<p class="target hud-num">'+esc(targetForSets(demo.target))+'</p></div>'
       + '<button type="button" class="close-btn" data-action="demo-close" aria-label="Fechar demonstração">'+icon("x",18)+'</button></div>'
-      + '<video src="'+esc(demo.video)+'" poster="'+posterFor(demo)+'" preload="auto"'+(demo.rate?' data-rate="'+demo.rate+'"':'')+' muted loop playsinline controls '+(reducedMotion?'':'autoplay ')+'aria-label="'+esc(demo.alt)+'"></video>'
+      + '<video data-demo-key="'+esc(demo.key)+'" poster="'+posterFor(demo)+'" preload="auto"'+(demo.rate?' data-rate="'+demo.rate+'"':'')+' muted loop playsinline webkit-playsinline controls aria-label="'+esc(demo.alt)+'"></video>'
+      + '<p class="video-status" id="dialog-video-status" role="status">Carregando vídeo…</p>'
       + '<p class="dialog-note">'+esc(demo.note)+'</p>'
       + '<button type="button" class="dialog-primary" data-action="demo-close">Entendi, bora treinar</button>'
       + '</div></div>';
     var dialogVideo=root.querySelector("video");
-    if(dialogVideo) playVideo(dialogVideo);
+    if(dialogVideo){
+      wireVideo(dialogVideo);
+      ensureVideoSrc(dialogVideo,false,true);
+      playVideo(dialogVideo);
+    }
     return;
   }
   if(victory){
