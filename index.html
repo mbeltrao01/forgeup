@@ -1210,7 +1210,7 @@ function currentSets(){
   return mission && mission.kind==="treino" ? (mission.sets||3) : DURATIONS[db.duration].sets;
 }
 function targetForSets(target){
-  return String(target).replace(/^3 ×/,currentSets()+" ×");
+  return String(target).replace(/^\d+ ×/,currentSets()+" ×");
 }
 function diffBadge(exercise){
   return '<span class="diff-badge diff-'+exercise.diff+' hud-num">'+DIFFS[exercise.diff].label+'</span>';
@@ -2082,7 +2082,7 @@ function renderContent(){
       + '<div class="finisher-head"><h3>'+icon("flame",18)+' Finisher de condicionamento <span class="muted small">(opcional)</span></h3>'
       + '<span class="xp-label hud-num" style="color:var(--pink)">+'+finisherXp(finisher)+' XP</span></div>'
       + '<p class="note" style="margin-top:.375rem"><strong style="color:var(--text)">'+esc(finisher.name)+'</strong>'+diffBadge(finisher)+warnBadges(finisher)+'</p>'
-      + '<p class="target hud-num">'+esc(finisher.target)+'</p>'
+      + '<p class="target hud-num">'+esc(targetForSets(finisher.target))+'</p>'
       + '<p class="note">'+esc(finisher.note)+' Fecha o treino queimando umas calorias extras — não é obrigatório para vencer a missão.</p>'
       + demoButton(finisher)
       + '<button type="button" class="swap-btn'+(finisherPickerOpen?" open":"")+'" data-action="picker" data-slot="cardio" aria-expanded="'+finisherPickerOpen+'" aria-label="Trocar o finisher de condicionamento">'
@@ -2253,7 +2253,7 @@ function catalogGridHtml(){
       + demoButton(v)
       + '<h3>'+esc(v.name)+diffBadge(v)+warnBadges(v)+'</h3>'
       + '<p class="catalog-meta">'+esc(entry.group)+'</p>'
-      + '<p class="target hud-num">'+esc(v.target)+' · +'+DIFFS[v.diff].xp+' XP/série</p>'
+      + '<p class="target hud-num">'+esc(targetForSets(v.target))+' · +'+DIFFS[v.diff].xp+' XP/série</p>'
       + '<p class="note">'+esc(v.note)+'</p>'
       + '<button type="button" class="catalog-use'+(current?" current":"")+'" data-action="choose-variant" data-slot="'+entry.slotId+'" data-variant="'+esc(v.key)+'" '
       + (current?"disabled":"")+' aria-label="'+(current?esc(v.name)+" já está no treino":"Usar "+esc(v.name)+(entry.slotId==="cardio"?" como finisher":" no treino"))+'">'
